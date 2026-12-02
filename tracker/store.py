@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from tracker.user_mapping import normalize_user, FILE_EXTENSION_PATTERN
 from tracker.teams import DemoTeams
+from tracker.reconcile import reconcile
+from tracker.parser import span_contexts
 
 DAILY_TZ = ZoneInfo(os.getenv("DAILY_TZ", "Asia/Kolkata"))
 
@@ -21,6 +23,15 @@ DAILY_FIELDS = [
 TOTAL_FIELDS = ["date", "requests", "input_tokens", "output_tokens", "total_tokens", "cost"]
 
 
+def _evidence(context: dict) -> set[tuple]:
+    facts = set()
+    for tier, field in ((2, "span_user"), (1, "resource_user")):
+        user = normalize_user(context.get(field))
+        if user:
+            facts.update((link, tier, user) for link in context.get("identity_links", []))
+    return facts
+
+
 class UsageStore:
     def __init__(self, data_dir: str):
         self.dir = Path(data_dir)
@@ -28,10 +39,15 @@ class UsageStore:
         self.events_path = self.dir / "events.jsonl"
         self.daily_path = self.dir / "daily_usage.csv"
         self.totals_path = self.dir / "daily_totals.csv"
+        self.contexts_path = self.dir / "span_contexts.jsonl"
         self._lock = threading.Lock()
         self._seen: set[str] = set()
         self._daily: dict[tuple, dict] = {}
         self._events: list[dict] = []
+        self._ledger: list[dict] = []
+        self._contexts: dict[str, dict] = {}
+        self._evidence: set[tuple] = set()
+        self._dirty = False
         self._teams = DemoTeams()
         self._replay()
 
@@ -78,6 +94,12 @@ class UsageStore:
             r["unpriced_requests"] += 1
 
     def _replay(self) -> None:
+        if self.contexts_path.exists():
+            with open(self.contexts_path, encoding="utf-8") as source:
+                for line in source:
+                    context = json.loads(line)
+                    self._contexts[context["key"]] = context
+                    self._evidence.update(_evidence(context))
         if not self.events_path.exists():
             return
         with open(self.events_path, "r", encoding="utf-8") as f:
@@ -86,10 +108,51 @@ class UsageStore:
                 if not line:
                     continue
                 e = json.loads(line)
+                if e["key"] in self._seen:
+                    continue
                 self._seen.add(e["key"])
-                self._accumulate(e)
-                self._events.append(e)
+                self._ledger.append(e)
+        self._rebuild()
         self._flush_csv()
+
+    def _refresh(self) -> None:
+        # Reconciliation spans the whole ledger, so it runs on read rather than per upload.
+        if self._dirty:
+            self._rebuild()
+            self._flush_csv()
+            self._dirty = False
+
+    def _rebuild(self) -> None:
+        contexts = dict(self._contexts)
+        for event in self._ledger:
+            if event.get("correlation"):
+                contexts.setdefault(event["key"], event["correlation"])
+            else:
+                legacy = self._legacy_context(event)
+                if legacy:
+                    contexts.setdefault(event["key"], legacy)
+        self._daily.clear()
+        self._events = reconcile(self._ledger, list(contexts.values()))
+        for event in self._events:
+            self._accumulate(event)
+
+    @staticmethod
+    def _legacy_context(event: dict) -> dict | None:
+        # Older unknown events kept raw attributes instead of a correlation record.
+        if not (event.get("span_attributes") or event.get("resource_attributes")):
+            return None
+        trace, _, span = event["key"].partition(":")
+
+        def attributes(values):
+            return [{"key": k, "value": {"stringValue": str(v)}} for k, v in values.items()]
+
+        return span_contexts({"resourceSpans": [{
+            "resource": {"attributes": attributes(event.get("resource_attributes", {}))},
+            "scopeSpans": [{"spans": [{
+                "traceId": trace, "spanId": span,
+                "attributes": attributes(event.get("span_attributes", {})),
+            }]}],
+        }]})[0]
 
     def _write_csv(self, path: Path, fields: list[str], rows: list[dict]) -> None:
         tmp = path.with_suffix(".tmp")
@@ -99,11 +162,24 @@ class UsageStore:
             w.writerows(rows)
         os.replace(tmp, path)
 
-    def add_events(self, events: list[dict]) -> int:
+    def add_events(self, events: list[dict], contexts: list[dict] | None = None) -> int:
         with self._lock:
-            new = [e for e in events if e["key"] not in self._seen]
-            if not new:
+            new = []
+            keys = set()
+            for event in events:
+                if event["key"] not in self._seen and event["key"] not in keys:
+                    new.append(dict(event))
+                    keys.add(event["key"])
+            changed_contexts = [c for c in (contexts or [])
+                                if self._contexts.get(c["key"]) != c]
+            if not new and not changed_contexts:
                 return 0
+            if changed_contexts:
+                with open(self.contexts_path, "a", encoding="utf-8") as target:
+                    for context in changed_contexts:
+                        target.write(json.dumps(context) + "\n")
+                        self._contexts[context["key"]] = context
+                        self._evidence.update(_evidence(context))
             with open(self.events_path, "a", encoding="utf-8") as f:
                 for e in new:
                     norm = normalize_user(e.get("user"))
@@ -111,23 +187,67 @@ class UsageStore:
                         e["user"] = norm
                     f.write(json.dumps(e) + "\n")
                     self._seen.add(e["key"])
-                    self._accumulate(e)
-                    self._events.append(e)
-            self._flush_csv()
+                    self._ledger.append(e)
+            self._dirty = True
             return len(new)
+
+    def novel_contexts(self, contexts: list[dict]) -> list[dict]:
+        """Keep only span contexts that contribute identity evidence not yet retained."""
+        with self._lock:
+            seen = set(self._evidence)
+            novel = []
+            for context in contexts:
+                facts = _evidence(context) - seen
+                if facts:
+                    novel.append(context)
+                    seen |= facts
+            return novel
+
+    def assign_users(self, assignments: dict[str, str]) -> int:
+        """Attach externally verified users to stored calls; also covers their sessions."""
+        with self._lock:
+            ledger = {e["key"]: e for e in self._ledger}
+            contexts = []
+            for key, user in assignments.items():
+                event = ledger.get(key)
+                user = normalize_user(user)
+                if not event or not user:
+                    continue
+                context = dict(self._contexts.get(key) or event.get("correlation")
+                               or self._legacy_context(event) or {"key": key})
+                if context.get("span_user") == user:
+                    continue
+                context["span_user"] = user
+                contexts.append(context)
+        if contexts:
+            self.add_events([], contexts)
+        return len(contexts)
+
+    def event_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._seen)
 
     def delete_user(self, username: str) -> int:
         with self._lock:
+            self._refresh()
             if not self.events_path.exists():
                 self._teams.remove_user(username)
                 return 0
 
             retained_lines = []
             deleted = 0
+            resolved_keys = {
+                e["key"] for e in self._events if e.get("user") == username
+            }
+            duplicate_keys = {
+                key for e in self._events if e.get("user") == username
+                for key in e.get("duplicate_keys", [])
+            }
+            removed_keys = resolved_keys | duplicate_keys
             with open(self.events_path, "r", encoding="utf-8") as source:
                 for line in source:
                     event = json.loads(line)
-                    if event.get("user") == username:
+                    if event["key"] in removed_keys:
                         deleted += 1
                     else:
                         retained_lines.append(line)
@@ -144,6 +264,18 @@ class UsageStore:
             self._seen.clear()
             self._daily.clear()
             self._events.clear()
+            self._ledger.clear()
+            retained_contexts = [
+                c for c in self._contexts.values()
+                if c["key"] not in removed_keys
+                and normalize_user(c.get("span_user")) != username
+                and normalize_user(c.get("resource_user")) != username
+            ]
+            with open(self.contexts_path, "w", encoding="utf-8") as target:
+                for context in retained_contexts:
+                    target.write(json.dumps(context) + "\n")
+            self._contexts.clear()
+            self._evidence.clear()
             self._replay()
             self._flush_csv()
             self._teams.remove_user(username)
@@ -168,6 +300,7 @@ class UsageStore:
 
     def summary(self, since: str | None = None) -> list[dict]:
         with self._lock:
+            self._refresh()
             return [
                  dict(date=d, user=u, agent=a, model=m,
                      **{**r, "cost": round(r["cost"], 9)},
@@ -179,7 +312,8 @@ class UsageStore:
 
     def get_events(self, limit: int | None = None, offset: int = 0, since: str | None = None) -> list[dict]:
         with self._lock:
-            events = self._events
+            self._refresh()
+            events = [{k: v for k, v in e.items() if k != "correlation"} for e in self._events]
             if since:
                 events = [e for e in events if e.get("date", "") >= since]
             if offset > 0:
@@ -193,11 +327,13 @@ class UsageStore:
 
     def event_count(self, since: str | None = None) -> int:
         with self._lock:
+            self._refresh()
             if since:
                 return sum(1 for e in self._events if e.get("date", "") >= since)
             return len(self._events)
 
     def get_teams(self) -> dict:
         with self._lock:
+            self._refresh()
             users = sorted({user for _, user, _, _ in self._daily})
             return self._teams.for_users(users)

@@ -27,6 +27,7 @@ venv/bin/python -m unittest discover -s tests -t .       # Python tests
 venv/bin/python -m scripts.seed_telemetry --direct       # seed local data/
 venv/bin/python scripts/report.py                        # daily cost report
 venv/bin/python scripts/send_sample_trace.py             # POSTs a sample trace to the deployed endpoint
+venv/bin/python -m scripts.reconcile_workspace --help     # preview/replay workspace usage safely
 ```
 
 In production, Azure App Service starts the API with

@@ -14,20 +14,20 @@ FILE_EXTENSION_PATTERN = re.compile(
 )
 
 IGNORED_USERS = {
-    "root",
-    "daemon",
-    "nobody",
-    "runner",
-    "system",
-    "administrator",
-    "admin",
-    "service",
-    "public",
-    "default",
-    "shared",
-    "local-os-user",
-    "unknown",
-    "azureuser"
+    # "root",
+    # "daemon",
+    # "nobody",
+    # "runner",
+    # "system",
+    # "administrator",
+    # "admin",
+    # "service",
+    # "public",
+    # "default",
+    # "shared",
+    # "local-os-user",
+    # "unknown",
+    # "azureuser"
 }
 
 # Canonical team GitHub accounts
@@ -84,6 +84,7 @@ DEFAULT_USER_MAPPINGS = {
     "2584949": "Skamalesh16",
     "2814343": "parth-bisht-tcs",
     "rajasekars": "rajasekar1809",
+    "2870831": "rajasekar1809",
     "125191": "san-bha",
     "kvssseshadrisastry": "seshadrisastrykvss",
     "saimaniyaswanthrejet": "Yaswanth77545",
@@ -97,19 +98,15 @@ DEFAULT_USER_MAPPINGS = {
     "318823":"ESavitha",
     "2733712":"rishi-tcs",
     "375758": "shanmugajaganathan",
-    "JeevanKumarAnanthula": "   jeevankumar-a"
+    "JeevanKumarAnanthula": "jeevankumar-a",
+    "Reetika": "reetika-31",
+    "ChetanNRevankar": "Chetan2995990",
+    "2982154": "KPratyusha25",
+    "2870464": "harshavardhankonamki-tcs",
+    "2864216": "abhishek125-sudo",
+    "154288": "njpp",
+    "Reetika": "reetika-31",
 
-    # "rachel.adams": "RamyaMurugan-tcs",
-    # "samuel.green": "Ganeshkumar-Balu",
-    # "sarah.chen": "Sanjay-Kumar-S-3",
-    # "alex.novak": "san-bha",
-    # "ananya.sharma": "Yaswanth77545",
-    # "carlos.mendez": "azhar909290",
-    # "david.kim": "HarshaSivakumar",
-    # "elena.rostova": "ChandruM56",
-    # "jordan.taylor": "seshadrisastrykvss",
-    # "lisa.wong": "rajasekar1809",
-    # "marcus.vance": "Hariharan07082002",
 }
 
 

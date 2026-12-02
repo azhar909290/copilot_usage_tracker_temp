@@ -17,7 +17,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 
-from tracker.parser import parse_spans
+from tracker.parser import parse_spans, span_contexts
 from tracker.github_metrics import GitHubMetrics, GitHubMetricsError
 from tracker.marketplace import MarketplaceCatalog
 from tracker.pricing import PriceBook
@@ -72,6 +72,7 @@ prices = PriceBook()
 store = UsageStore(os.getenv("DATA_DIR", "data"))
 marketplace = MarketplaceCatalog(os.path.join(store.dir, "marketplace_cache.json"))
 github_metrics = GitHubMetrics()
+ingest_lock = threading.Lock()
 
 @app.middleware("http")
 async def log_http_request(request: Request, call_next):
@@ -128,13 +129,31 @@ async def traces(request: Request):
         msg.ParseFromString(body)
         payload = MessageToDict(msg)
 
-    events = parse_spans(payload, prices)
-    added = store.add_events(events)
+    with ingest_lock:
+        events = parse_spans(payload, prices)
+        contexts = store.novel_contexts(span_contexts(payload))
+        known_keys = store.event_keys()
+        added = store.add_events(events, contexts)
+        # Raw, content-free records allow workspace-wide replay independently of arrival order.
+        for context in contexts:
+            log.info("gen_ai_span_context", extra={"record": json.dumps(context)})
+        unique_events = {e["key"]: e for e in events if e["key"] not in known_keys}
+        for event in unique_events.values():
+            record = {k: v for k, v in event.items()
+                      if k not in ("span_attributes", "resource_attributes")}
+            log.info("gen_ai_usage_record", extra={"record": json.dumps(record)})
     if added:
-        cost = sum(e["cost"] for e in events)
-        log.info("recorded %d LLM calls, batch cost %.6f %s", added, cost, prices.currency)
-        for ev in events:
+        cost = sum(e["cost"] for e in unique_events.values())
+        log.info("accepted %d usage spans, raw batch cost %.6f %s", added, cost, prices.currency)
+        for ev in unique_events.values():
             dim = {
+                "key": ev["key"],
+                "timestamp": ev["timestamp"],
+                "session_ids": ",".join(
+                    link.removeprefix("session:")
+                    for link in ev.get("correlation", {}).get("identity_links", [])
+                    if link.startswith("session:")
+                ),
                 "user": ev["user"],
                 "agent": ev["agent"],
                 "model": ev["model"],
@@ -232,16 +251,10 @@ def activity_events(limit: int | None = None, offset: int = 0, days: int | None 
     }
 
 
-@app.delete(
-    "/api/v1/usage/users/{username}",
-    name="delete_user_usage",
-    operation_id="delete_user_usage",
-    tags=["Usage"],
-)
-def delete_user_usage(username: str, authorization: str | None = Header(default=None)):
+def _require_admin(authorization: str | None) -> None:
     expected_token = os.getenv("USER_DATA_DELETE_TOKEN")
     if not expected_token:
-        raise HTTPException(status_code=503, detail="User data deletion is not configured")
+        raise HTTPException(status_code=503, detail="User data administration is not configured")
 
     scheme, separator, supplied_token = (authorization or "").partition(" ")
     if (not separator or scheme.lower() != "bearer"
@@ -252,8 +265,33 @@ def delete_user_usage(username: str, authorization: str | None = Header(default=
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+
+@app.delete(
+    "/api/v1/usage/users/{username}",
+    name="delete_user_usage",
+    operation_id="delete_user_usage",
+    tags=["Usage"],
+)
+def delete_user_usage(username: str, authorization: str | None = Header(default=None)):
+    _require_admin(authorization)
     deleted = store.delete_user(username)
     return {"user": username, "deleted_events": deleted}
+
+
+@app.post(
+    "/api/v1/usage/attributions",
+    name="assign_call_users",
+    operation_id="assign_call_users",
+    tags=["Usage"],
+)
+def assign_call_users(assignments: dict[str, str],
+                      authorization: str | None = Header(default=None)):
+    """Attach verified users (call key -> user) to unknown calls and their sessions."""
+    _require_admin(authorization)
+    with ingest_lock:
+        assigned = store.assign_users(assignments)
+    unknown = sum(e["user"] == "unknown" for e in store.get_events())
+    return {"assigned": assigned, "unknown_calls_remaining": unknown}
 
 
 @app.get("/agents", include_in_schema=False)

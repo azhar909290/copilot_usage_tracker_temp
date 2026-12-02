@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 import threading
@@ -16,6 +17,33 @@ from tests.test_store import event
 
 
 class AgentTelemetryTests(unittest.TestCase):
+    def test_receiver_retains_late_identity_and_does_not_reexport_duplicate_usage(self):
+        from tests.test_parser import attribute
+
+        def request(spans):
+            return Mock(headers={"content-type": "application/json"}, body=AsyncMock(
+                return_value=json.dumps({"resourceSpans": [
+                    {"scopeSpans": [{"spans": spans}]}
+                ]}).encode()
+            ))
+
+        child = {"traceId": "late-server-user", "spanId": "chat", "parentSpanId": "root",
+                 "attributes": [attribute("gen_ai.usage.input_tokens", 100)]}
+        parent = {"traceId": "late-server-user", "spanId": "root",
+                  "attributes": [attribute("user.name", "alice")]}
+        with tempfile.TemporaryDirectory() as directory:
+            usage_store = UsageStore(directory)
+            with patch.object(server, "store", usage_store), patch.object(server, "log") as log:
+                asyncio.run(server.traces(request([child, child])))
+                self.assertEqual(usage_store.get_events()[0]["user"], "unknown")
+                asyncio.run(server.traces(request([parent])))
+                self.assertEqual(usage_store.get_events()[0]["user"], "alice")
+                asyncio.run(server.traces(request([child])))
+            messages = [call.args[0] for call in log.info.call_args_list]
+            self.assertEqual(messages.count("gen_ai_usage_record"), 1)
+            self.assertEqual(messages.count("gen_ai_agent_call"), 1)
+            self.assertEqual(UsageStore(directory).get_events()[0]["user"], "alice")
+
     def test_sdk_exports_agent_metrics_through_protobuf_receiver(self):
         batches = []
 

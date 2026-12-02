@@ -59,7 +59,7 @@ policy), use this configuration:
 | What is captured | Attribute key in OTel span |
 | :--- | :--- |
 | GitHub account login (e.g. `alice`, `bob`) | `user.name` |
-| Local OS username | `process.user.name` *(not used for identity by this receiver)* |
+| Local OS username | `process.user.name` *(normalized through the alias mapping)* |
 | Machine hostname | `host.name` |
 
 With `captureIdentity` enabled at the **managed (org) level**, every Copilot Chat
@@ -87,11 +87,10 @@ LLM sub-calls in that trace to that user — including background spans like
 | `"serviceName": "copilot"` | ✅ Yes | Labels all spans with the service name |
 | `"resourceAttributes": { "deployment.environment": "production" }` | ✅ Yes | Adds an org-level tag to every span |
 
-Your `managed-settings.json` is already correct for org-wide use. No changes needed.
-The only reason tokens land in `unknown` is that background sub-spans (streaming
-completions, title generators) arrive at the receiver before the root session span
-that carries the identity. The trace-level identity cache added to `tracker/parser.py`
-resolves this — within a single request batch.
+Unknown calls can result from missing identity attributes, out-of-order exports,
+or conflicting identities. Enable approved identity capture on the emitting clients.
+The receiver retains content-free identity evidence from all spans, including
+non-usage root spans, so later batches can repair earlier calls.
 
 For Copilot custom agents, the tracker prefers `copilot_chat.mode_name` on the
 nearest available agent invocation over internal labels such as `panel/editAgent`.
@@ -142,8 +141,8 @@ If two different attribute keys are used by different parts of the client, they 
 resolve to the same person but appear as different labels in the ledger.
 An OS-style name in the User column means that name was supplied through
 `user.name`, `enduser.id`, or `user.id`; the ledger alone cannot prove which client
-configuration supplied it. The receiver does **not** use `process.user.name` as a
-GitHub identity.
+configuration supplied it. The receiver also accepts `process.user.name` as a resource fallback, normalizing
+configured OS aliases and employee IDs to their GitHub account.
 
 The receiver resolves identity in this order:
 
@@ -163,17 +162,105 @@ user attributes are `user.name`, `enduser.id`, `user.id`, `github.actor`,
 `github.user.login`, `github.user`, `actor.login`, `user.login`,
 `enduser.pseudo.id`, `copilot.user`, `copilot.user.login`, and `copilot.actor`.
 
-Inheritance uses bounded in-memory caches and works across resource groups and
-earlier batches. A parent arriving in a later request does not retroactively
-update stored events; restarting the receiver clears these caches. `unknown`
-means no supported identity was available. Existing labels remain separate and
-are not automatically merged or assigned to a GitHub account.
+The parser caches earlier batches, while the store independently reconciles the
+whole retained ledger against `span_contexts.jsonl` (only spans that add new
+identity evidence are retained). Reconciliation runs when data is read, not on
+every upload. This includes parent/trace,
+conversation/session, explicit user IDs/OIDs, and unique service-instance IDs.
+An OID is an identity link, not a display username. Co-observed identities can
+resolve anonymous calls; conflicting evidence stays unknown. Neither hostname
+alone nor proximity to another person's call is sufficient evidence.
 
-Seeing three labels does not by itself prove duplicate accounting. Event keys
-are trace ID plus span ID, and parent `invoke_agent` rollups are excluded by
-default. Verify actual event keys before treating separate rows as duplicates.
-For new calls, enable approved identity capture or configure the explicit GitHub
-alias above on each emitting client. Neither option relabels historical rows.
+The raw ledger remains intact for audit. Summaries, totals, and recorded calls
+use the reconciled view, including on restart. Exact repeated span keys count
+once. A `copilotLanguageModelWrapper`/provider pair counts once only when model
+(ignoring its provider prefix) and both token counts match, with a shared request
+ID, parent relationship, or tightly nested timing plus a shared trace, session,
+or known person. Timing fallback requires one span nested in the other, starting
+within two seconds of it.
+Ambiguous many-to-one matches and calls from different known people remain
+separate. The provider row is retained with `duplicate_keys` for audit.
+
+### Replaying Log Analytics data
+
+The API dashboard reads the file-backed ledger, not Log Analytics directly.
+Azure telemetry is append-only: reconciliation does not delete workspace rows.
+New ingestion exports `gen_ai_usage_record` and `gen_ai_span_context` (new identity
+evidence only) logs with a
+JSON `record` dimension, preserving original timestamps, span IDs, correlation
+IDs, and direct identity evidence without prompt/response content.
+`gen_ai_agent_call` is a compatibility/raw log; do not sum it as reconciled usage. It
+also carries `key` and `session_ids` dimensions for correlation.
+
+Use an existing Azure CLI login with permission to query the workspace-backed
+Application Insights application:
+
+```sh
+venv/bin/python -m scripts.reconcile_workspace \
+  --app-id <Application-Insights-AppId> \
+  --start 2026-11-26T00:00:00+00:00 --end 2026-11-28T00:00:00+00:00 \
+  --data-dir data --save-export /secure/path/workspace-rows.json
+```
+
+This previews repairs using a temporary ledger. It queries **all** traces,
+dependencies, and requests in the interval, not just a filtered person's rows;
+identity evidence may be on a different span. It uses hourly windows, subdivides
+large/partial results, and fails rather than applying an incomplete result.
+Choose a range containing the associated identity/session spans as well as calls.
+For a Portal export, use `--export /secure/path/workspace-rows.json` instead of
+`--app-id`, with a complete JSON array of query rows.
+
+To persist the repaired view, stop the receiver, back up the data directory, run
+the same command with `--apply`, then restart it. Do not run an applying command
+against a data directory used by a live receiver. Exported data contains identity
+metadata; protect it under the same access and retention policy as the ledger.
+
+Old logs without a replay record are reported, not invented as model calls.
+Historical ledger rows can still be deduplicated from saved timing/person
+evidence, and old unknown rows with saved span/resource attributes can use their
+identity links. If an old log lacks original span IDs, timestamps, or a matching
+identity, automatic attribution cannot be proven and it remains unresolved.
+
+### Repairing historical unknown calls
+
+Calls recorded before span contexts were retained can only be attributed from
+the workspace upload metadata. Each OTLP upload is one request whose
+`OperationId` is shared by its `gen_ai_agent_call` / `unresolved_user_span` logs.
+Run this in the Log Analytics workspace (widen `start` to cover the affected days)
+and export the result as CSV. The `AppRoleName` filter keeps only rows from the
+deployed receiver (`usage-api`):
+
+```kusto
+let start = datetime(2026-11-24T00:00:00Z);
+let calls = AppTraces
+| where TimeGenerated >= start and AppRoleName == "usage-api"
+| where Message == "gen_ai_agent_call" or Message startswith "unresolved_user_span"
+| extend user = tostring(Properties.user), key = extract(@"key=(\S+)", 1, Message);
+let batchUsers = calls
+| where Message == "gen_ai_agent_call" and isnotempty(user) and user != "unknown"
+| summarize batch_users = make_set(user) by OperationId;
+calls
+| where Message startswith "unresolved_user_span"
+| summarize keys = make_set(key), first_seen = min(TimeGenerated), calls = count() by OperationId
+| join kind=leftouter batchUsers on OperationId
+| project first_seen, OperationId, calls, batch_users, keys
+| order by first_seen asc
+```
+
+A group is assigned only when its upload batch names exactly one person. If an
+export also has `ClientIP`/`ip_users` columns (request telemetry, when enabled),
+an unmasked client IP that named exactly one person in that hour is used as a
+fallback. Assigning a call also attributes the other
+unknown calls in its session. Preview, then apply to the deployed receiver:
+
+```sh
+venv/bin/python -m scripts.reconcile_workspace --attributions unknown-calls.csv
+USER_DATA_DELETE_TOKEN=... venv/bin/python -m scripts.reconcile_workspace \
+  --attributions unknown-calls.csv --apply --api-url https://<receiver-host>
+```
+
+The endpoint is `POST /api/v1/usage/attributions` (`{"<call key>": "<user>"}`,
+bearer `USER_DATA_DELETE_TOKEN`). Ambiguous groups are reported and left unknown.
 
 ## Custom Python Agents
 

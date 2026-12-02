@@ -1,6 +1,7 @@
 """Turn OTLP trace payloads (as dicts) into usage events."""
 import os
 import re
+import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -68,6 +69,13 @@ def _extract_user(a: dict) -> str | None:
         if val is not None and str(val).strip():
             u = normalize_user(str(val))
             if u:
+                try:
+                    uuid.UUID(str(val))
+                except ValueError:
+                    pass
+                else:
+                    if u == str(val).strip():
+                        continue
                 return u
     return None
 
@@ -160,8 +168,59 @@ def _remember(trace_id: str, span_id: str, agent: str | None,
         _AGENT_CACHE.popitem(last=False)
 
 
+def span_contexts(payload: dict) -> list[dict]:
+    """Retain correlation IDs and direct identities, including non-usage spans."""
+    contexts = []
+    for rs in payload.get("resourceSpans", []):
+        res = attrs(rs.get("resource", {}).get("attributes"))
+        for ss in rs.get("scopeSpans", []):
+            for span in ss.get("spans", []):
+                a = attrs(span.get("attributes"))
+                trace = span.get("traceId")
+                links, call_links = set(), set()
+                if trace:
+                    links.add(f"trace:{trace}")
+                    call_links.add(f"trace:{trace}")
+                for source in (res, a):
+                    for key in SESSION_ATTR_KEYS:
+                        if source.get(key):
+                            link = f"session:{source[key]}"
+                            links.add(link)
+                            call_links.add(link)
+                    for key in ("user.oid", "enduser.oid", "oid", "user.id",
+                                "enduser.id", "github.user.id", "enduser.pseudo.id"):
+                        if source.get(key):
+                            value = str(source[key]).strip().lower()
+                            namespace = "oid" if key in ("user.oid", "enduser.oid", "oid") else key
+                            try:
+                                uuid.UUID(value)
+                            except ValueError:
+                                pass
+                            else:
+                                namespace = "oid"
+                            links.add(f"identity:{namespace}:{value}")
+                    if source.get("service.instance.id"):
+                        links.add(f"instance:{source['service.instance.id']}")
+                    for key in ("gen_ai.response.id", "gen_ai.request.id",
+                                "copilot_chat.request_id"):
+                        if source.get(key):
+                            call_links.add(f"request:{key}:{source[key]}")
+                contexts.append({
+                    "key": f"{trace or ''}:{span.get('spanId', '')}",
+                    "parent_key": (f"{trace or ''}:{span['parentSpanId']}"
+                                   if span.get("parentSpanId") else None),
+                    "span_user": _extract_user(a) or _extract_path_user(a),
+                    "span_agent": a.get("gen_ai.agent.name"),
+                    "resource_user": _extract_user(res) or _extract_os_user(res),
+                    "identity_links": sorted(links),
+                    "call_links": sorted(call_links),
+                })
+    return contexts
+
+
 def parse_spans(payload: dict, price_book) -> list[dict]:
     events: list[dict] = []
+    contexts = {c["key"]: c for c in span_contexts(payload)}
     # Pass 1: Cache identities (user, trace, session, and span hierarchy) across batches
     for rs in payload.get("resourceSpans", []):
         res = attrs(rs.get("resource", {}).get("attributes"))
@@ -329,6 +388,7 @@ def parse_spans(payload: dict, price_book) -> list[dict]:
                 "cost": round(cost, 10) if cost is not None else 0.0,
                 "priced": cost is not None,
             }
+            ev["correlation"] = contexts[ev["key"]]
             if u == "unknown":
                 ev["span_attributes"] = a
                 ev["resource_attributes"] = res

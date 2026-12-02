@@ -12,6 +12,19 @@ def attribute(key, value):
 
 
 class ParserTests(unittest.TestCase):
+    def test_opaque_oid_is_correlation_not_a_display_username(self):
+        payload = {"resourceSpans": [{"scopeSpans": [{"spans": [{
+            "traceId": "opaque-identity", "spanId": "chat",
+            "attributes": [
+                attribute("user.id", "00000000-0000-0000-0000-000000000001"),
+                attribute("gen_ai.usage.input_tokens", 100),
+            ],
+        }]}]}]}
+        event = parse_spans(payload, PriceBook())[0]
+        self.assertEqual(event["user"], "unknown")
+        self.assertIn("identity:oid:00000000-0000-0000-0000-000000000001",
+                      event["correlation"]["identity_links"])
+
     def test_identity_inherits_across_batches_and_unnamed_intermediate_spans(self):
         parent = {
             "traceId": "identity-batches", "spanId": "root",
