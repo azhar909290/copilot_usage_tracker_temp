@@ -180,5 +180,70 @@ class MarketplaceTests(unittest.TestCase):
             self.assertEqual(load.call_count, 2)
 
 
+    def test_derives_catalogue_from_manifest_ref_or_agent_prefix(self):
+        paths = [
+            ".github/agents/a1.1-product-discovery.agent.md",
+            ".github/manifests/a1.1-product-discovery.manifest.yaml",
+            ".github/agents/a5.1-test-strategy.agent.md",
+            ".github/manifests/a5.1-test-strategy.manifest.yaml",
+            ".github/agents/uc1-test-plan.agent.md",
+            ".github/manifests/uc1-test-plan.manifest.yaml",
+            ".github/agents/x02-information-builder.agent.md",
+        ]
+        files = {
+            f"{RAW_ROOT}/.github/agents/a1.1-product-discovery.agent.md": MARKDOWN,
+            f"{RAW_ROOT}/.github/manifests/a1.1-product-discovery.manifest.yaml": (
+                "agent:\n  name: Product Discovery\n  catalogue_ref: \"A-DEV A1.1\"\n"
+            ),
+            f"{RAW_ROOT}/.github/agents/a5.1-test-strategy.agent.md": "---\ndescription: Test\n---",
+            f"{RAW_ROOT}/.github/manifests/a5.1-test-strategy.manifest.yaml": (
+                "agent:\n  name: Test Strategy\n  catalogue_ref: \"A-DEV A5.1\"\n"
+            ),
+            f"{RAW_ROOT}/.github/agents/uc1-test-plan.agent.md": "---\ndescription: UC1\n---",
+            f"{RAW_ROOT}/.github/manifests/uc1-test-plan.manifest.yaml": (
+                "agent:\n  name: UC1\n  catalogue_ref: \"Use case UC1\"\n"
+            ),
+            f"{RAW_ROOT}/.github/agents/x02-information-builder.agent.md": "---\ndescription: Util\n---",
+        }
+        with patch.object(marketplace, "_fetch_json", return_value=tree(*paths)), \
+                patch.object(marketplace, "_fetch_text", side_effect=files.__getitem__):
+            agents = {a["id"]: a for a in marketplace._load_agents(marketplace.DEFAULT_MARKETPLACE_URL)}
+        self.assertEqual(agents["a1.1-product-discovery"]["catalogue"], "A1")
+        self.assertEqual(agents["a5.1-test-strategy"]["catalogue"], "A5")
+        self.assertEqual(agents["uc1-test-plan"]["catalogue"], "UC")
+        self.assertEqual(agents["x02-information-builder"]["catalogue"], "X")
+
+    def test_database_engine_catalog_saves_and_reloads_agents(self):
+        from tracker.db import create_db_engine, sqlite_url
+
+        agent = {
+            "id": "uc1-test-plan",
+            "name": "uc1-test-plan",
+            "display_name": "UC1: Test plan from requirements",
+            "description": "Use-case pipeline.",
+            "argument_hint": "",
+            "plugin_id": marketplace.REPOSITORY,
+            "plugin_name": "AgentVerse DevJourney",
+            "version": "1.0.0",
+            "status": "accepted",
+            "path": ".github/agents/uc1-test-plan.agent.md",
+            "url": f"{marketplace.REPOSITORY_URL}/blob/rev/.github/agents/uc1-test-plan.agent.md",
+            "kind": "agent",
+            "has_definition": True,
+            "skills": ["test-strategy"],
+            "catalogue": "UC",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            engine = create_db_engine(sqlite_url(directory))
+            try:
+                with patch.object(marketplace, "_load_agents", return_value=[agent]):
+                    result = marketplace.MarketplaceCatalog(engine).get()
+                self.assertEqual(result["agents"], [agent])
+                reloaded = marketplace.MarketplaceCatalog(engine)._agents
+                self.assertEqual(reloaded, [agent])
+            finally:
+                engine.dispose()
+
+
 if __name__ == "__main__":
     unittest.main()

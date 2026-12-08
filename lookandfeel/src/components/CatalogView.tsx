@@ -1,6 +1,22 @@
 "use client";
 
-import { ArrowUpRight, ExternalLink, X } from "lucide-react";
+import {
+  Activity,
+  ArrowUpRight,
+  Bot,
+  ClipboardList,
+  Code2,
+  Compass,
+  Database,
+  ExternalLink,
+  FlaskConical,
+  Layers,
+  RefreshCw,
+  Workflow,
+  Wrench,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useReducedMotion } from "@/lib/motion";
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
@@ -11,26 +27,46 @@ import { Person } from "./Person";
 import { Reveal } from "./Reveal";
 import { Empty } from "./table";
 
-type Family = { id: string; code: string; name: string; hues: [string, string, string] };
+type Family = { id: string; code: string; name: string; icon: LucideIcon; hues: [string, string, string] };
 
 /** Each catalogue family wears a two-to-three hue signature drawn from the triad and its neighbours. */
 const FAMILIES: Family[] = [
-  { id: "A-DEV", code: "A-DEV", name: "Development journey", hues: ["var(--c-calls)", "var(--c-tokens)", "var(--c-sky)"] },
-  { id: "A-ASR", code: "A-ASR", name: "Assurance & testing", hues: ["var(--c-rose)", "var(--c-tokens)", "var(--c-sun)"] },
-  { id: "B-MOD", code: "B-MOD", name: "Modernisation", hues: ["var(--c-cost)", "var(--c-sun)", "var(--c-rose)"] },
-  { id: "D-DATA", code: "D-DATA", name: "Data & analytics", hues: ["var(--c-lime)", "var(--c-calls)", "var(--c-sky)"] },
-  { id: "OTHER", code: "Other", name: "Standalone agents", hues: ["var(--c-sky)", "var(--c-tokens)", "var(--c-calls)"] },
-  { id: "TELEMETRY", code: "Observed", name: "Telemetry only", hues: ["var(--muted)", "var(--c-tokens)", "var(--faint)"] },
+  { id: "A1", code: "A1", name: "Product", icon: Compass, hues: ["var(--c-sky)", "var(--c-calls)", "var(--c-tokens)"] },
+  { id: "A2", code: "A2", name: "Requirements", icon: ClipboardList, hues: ["var(--c-calls)", "var(--c-tokens)", "var(--c-sky)"] },
+  { id: "A4", code: "A4", name: "Architecture & Design", icon: Layers, hues: ["var(--c-tokens)", "var(--c-sky)", "var(--c-cost)"] },
+  { id: "A5", code: "A5", name: "Test Design", icon: FlaskConical, hues: ["var(--c-rose)", "var(--c-tokens)", "var(--c-sun)"] },
+  { id: "A6", code: "A6", name: "Build", icon: Code2, hues: ["var(--c-lime)", "var(--c-calls)", "var(--c-sky)"] },
+  { id: "UC", code: "UC", name: "Use Cases", icon: Workflow, hues: ["var(--c-sun)", "var(--c-cost)", "var(--c-lime)"] },
+  { id: "X", code: "X", name: "Utilities", icon: Wrench, hues: ["var(--c-sky)", "var(--c-lime)", "var(--c-tokens)"] },
+  { id: "B-MOD", code: "B-MOD", name: "Modernisation", icon: RefreshCw, hues: ["var(--c-cost)", "var(--c-sun)", "var(--c-rose)"] },
+  { id: "D-DATA", code: "D-DATA", name: "Data & analytics", icon: Database, hues: ["var(--c-lime)", "var(--c-tokens)", "var(--c-sky)"] },
+  { id: "OTHER", code: "Other", name: "Standalone agents", icon: Bot, hues: ["var(--c-sky)", "var(--c-tokens)", "var(--c-calls)"] },
+  { id: "TELEMETRY", code: "Observed", name: "Telemetry only", icon: Activity, hues: ["var(--muted)", "var(--c-tokens)", "var(--faint)"] },
 ];
 const FAMILY = new Map(FAMILIES.map((family) => [family.id, family]));
 
-function familyOf(catalogue?: string | null) {
-  const match = FAMILIES.find((family) => catalogue?.toUpperCase().startsWith(family.id));
-  return match ?? FAMILY.get("OTHER")!;
+function familyOf(catalogue?: string | null, name?: string | null, isObserved = false) {
+  const id = (name ?? "").trim().toLowerCase();
+  const stageMatch = id.match(/^(a[12456])\.\d+(?:-|$)/);
+  if (stageMatch) return FAMILY.get(stageMatch[1].toUpperCase())!;
+  if (/^uc\d+(?:-|$)/.test(id)) return FAMILY.get("UC")!;
+  if (/^x\d+(?:-|$)/.test(id)) return FAMILY.get("X")!;
+  if (/^b\d+(?:\.\d+)?(?:-|$)/.test(id)) return FAMILY.get("B-MOD")!;
+  if (/^d\d+(?:\.\d+)?(?:-|$)/.test(id)) return FAMILY.get("D-DATA")!;
+
+  const cat = (catalogue ?? "").trim().toUpperCase();
+  const catStage = cat.match(/\b(A[12456])\b/);
+  if (catStage) return FAMILY.get(catStage[1])!;
+  if (cat.startsWith("USE CASE") || cat === "UC") return FAMILY.get("UC")!;
+  if (cat === "X" || cat.startsWith("X-UTIL")) return FAMILY.get("X")!;
+  if (cat.startsWith("A-ASR")) return FAMILY.get("A5")!;
+  if (cat.startsWith("B-MOD")) return FAMILY.get("B-MOD")!;
+  if (cat.startsWith("D-DATA")) return FAMILY.get("D-DATA")!;
+  return FAMILY.get(isObserved ? "TELEMETRY" : "OTHER")!;
 }
 
 function agentCode(name: string) {
-  const match = name.match(/^([a-z])(\d+(?:\.\d+)?)/i);
+  const match = name.match(/^([a-z]{1,2})(\d+(?:\.\d+)?)/i);
   return match ? `${match[1].toUpperCase()}${match[2]}` : name.slice(0, 3).toUpperCase();
 }
 
@@ -115,7 +151,7 @@ export function CatalogView({
           status: agent.status || undefined,
           url: agent.url,
           path: agent.path,
-          family: familyOf(agent.catalogue),
+          family: familyOf(agent.catalogue, agent.name || agent.id),
           requests: measure?.requests ?? 0,
           tokens: measure?.tokens ?? 0,
           cost: measure?.cost ?? 0,
@@ -131,7 +167,7 @@ export function CatalogView({
         title: measure.name,
         code: agentCode(measure.name),
         description: "Seen in usage telemetry but not defined in the AgentVerse DevJourney catalogue.",
-        family: FAMILY.get("TELEMETRY")!,
+        family: familyOf(null, measure.name, true),
         requests: measure.requests,
         tokens: measure.tokens,
         cost: measure.cost,
@@ -188,6 +224,7 @@ export function CatalogView({
         {familyStats.map((stat, index) => {
           const [h1, h2, h3] = stat.family.hues;
           const pressed = family === stat.family.id;
+          const Icon = stat.family.icon;
           return (
             <Reveal key={stat.family.id} delay={index * 0.06} style={{ display: "flex" }}>
               <button
@@ -197,14 +234,31 @@ export function CatalogView({
                 onClick={() => setFamily(pressed ? null : stat.family.id)}
                 style={{ "--h1": h1, "--h2": h2, "--h3": h3, width: "100%" } as CSSProperties}
               >
-                <span className="family-code">
-                  <i aria-hidden="true">
-                    <b style={{ background: h1 }} />
-                    <b style={{ background: h2 }} />
-                    <b style={{ background: h3 }} />
-                  </i>
-                  {stat.family.code}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%" }}>
+                  <span className="family-code">
+                    <i aria-hidden="true">
+                      <b style={{ background: h1 }} />
+                      <b style={{ background: h2 }} />
+                      <b style={{ background: h3 }} />
+                    </i>
+                    {stat.family.code}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      width: 28,
+                      height: 28,
+                      borderRadius: 8,
+                      color: h1,
+                      background: `color-mix(in srgb, ${h1} 14%, transparent)`,
+                    }}
+                  >
+                    <Icon size={15} />
+                  </span>
+                </div>
                 <h3>{stat.family.name}</h3>
                 <div className="family-figures">
                   <strong className="num" style={{ color: h1 }}>
@@ -234,19 +288,23 @@ export function CatalogView({
             <i />
             All families <span className="num">{tiles.length}</span>
           </button>
-          {familyStats.map((stat) => (
-            <button
-              key={stat.family.id}
-              type="button"
-              className="chip"
-              aria-pressed={family === stat.family.id}
-              onClick={() => setFamily(family === stat.family.id ? null : stat.family.id)}
-              style={{ "--chip": stat.family.hues[0] } as CSSProperties}
-            >
-              <i />
-              {stat.family.name} <span className="num">{stat.count}</span>
-            </button>
-          ))}
+          {familyStats.map((stat) => {
+            const Icon = stat.family.icon;
+            return (
+              <button
+                key={stat.family.id}
+                type="button"
+                className="chip"
+                aria-pressed={family === stat.family.id}
+                onClick={() => setFamily(family === stat.family.id ? null : stat.family.id)}
+                style={{ "--chip": stat.family.hues[0] } as CSSProperties}
+              >
+                <i />
+                <Icon size={13} aria-hidden="true" />
+                {stat.family.name} <span className="num">{stat.count}</span>
+              </button>
+            );
+          })}
         </div>
         <div className="catalog-chips">
           <button type="button" className="chip" aria-pressed={usedOnly} onClick={() => setUsedOnly((value) => !value)} style={{ "--chip": "var(--positive)" } as CSSProperties}>
@@ -271,6 +329,7 @@ export function CatalogView({
           <AnimatePresence mode="popLayout" initial={true}>
             {visible.map((tile, index) => {
               const [h1, h2, h3] = tile.family.hues;
+              const Icon = tile.family.icon;
               return (
                 <motion.button
                   layout={!reduced}
@@ -286,7 +345,10 @@ export function CatalogView({
                   onClick={() => setOpen(tile.key)}
                 >
                   <span className="agent-top">
-                    <span className="agent-code">{tile.code}</span>
+                    <span className="agent-code" style={{ gap: 5 }}>
+                      <Icon size={12} aria-hidden="true" />
+                      {tile.code}
+                    </span>
                     {tile.requests > 0 ? (
                       <span className="pill is-positive">In use</span>
                     ) : (
@@ -347,6 +409,7 @@ export function CatalogView({
                     <b key={hue} style={{ background: hue }} />
                   ))}
                 </i>
+                <active.family.icon size={14} style={{ color: active.family.hues[0] }} aria-hidden="true" />
                 {active.family.name} · {active.code}
               </span>
               <div>
