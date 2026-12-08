@@ -34,22 +34,38 @@ The Python API is deployed to the Azure Web App named `otel-data` by the backend
 
 1. A telemetry client exports trace batches to `POST /v1/traces`.
 2. The API accepts OTLP JSON or protobuf (and decompresses gzip request bodies), then parses spans into usage events.
-3. The store deduplicates events in-process, appends new events to its JSONL ledger, updates in-memory aggregates, and regenerates CSV files.
-4. The dashboard fetches usage data and agent catalogue data from the API.
-5. The frontend stores the responses in page state and applies its filters and grouping calculations to render the views.
+3. The store inserts unseen calls into the `usage_events` ledger table (deduplicated by span key) and bumps the ledger version.
+4. On the next read, the store reconciles the whole ledger (user resolution, duplicate wrapper spans), writes the results back to `usage_events`, and rematerializes `daily_usage`.
+5. The dashboard fetches usage data and agent catalogue data from the API, which reads them from the database.
+6. The frontend stores the responses in page state and applies its filters and grouping calculations to render the views.
 
 ### 2.3 Storage and operational boundary
 
-Usage data is file-backed in the Python service. `DATA_DIR` controls the directory and defaults to `data/`. The store uses:
+All data lives in a relational database accessed through SQLAlchemy Core ([`tracker/db.py`](../tracker/db.py)):
 
-| File | Purpose |
-|---|---|
-| `events.jsonl` | Event ledger; source used to rebuild in-memory state |
-| `daily_usage.csv` | Daily usage grouped by user, agent, and model |
-| `daily_totals.csv` | Daily totals across users, agents, and models |
-| `marketplace_cache.json` | Cached agent catalogue |
+- **Production:** PostgreSQL (e.g. Azure Database for PostgreSQL – Flexible Server), configured with `DATABASE_URL` (`postgresql://user:pass@host:5432/db?sslmode=require`).
+- **Local development and tests:** when `DATABASE_URL` is unset, a SQLite file at `DATA_DIR/usage.db` (default `data/usage.db`).
 
-The application code does **not** write usage events to Azure Blob Storage or a database. The actual persistence and sharing characteristics therefore depend on the App Service filesystem configuration and instance topology, which are not specified in this repository. Confirm that configuration before relying on data surviving restarts or being consistent across multiple instances.
+Tables are created on startup if missing. To migrate the legacy file-backed `data/` directory (`events.jsonl`, `span_contexts.jsonl`, `marketplace_cache.json`, `team_assignments.json`), run `venv/bin/python -m scripts.import_file_data` once with `DATABASE_URL` set; it is idempotent. The old CSV files are derived data and are not needed.
+
+#### Data model
+
+| Table | Grain | Purpose |
+|---|---|---|
+| `usage_events` | One row per priced LLM call span (`event_key` = `traceId:spanId`, unique) | Append-only ledger. `reported_user` is what the parser saw at ingest; `username` and `duplicate_of` are written by reconciliation. Calls with `duplicate_of` set are wrapper spans folded into another call and are excluded from reports. |
+| `span_contexts` | One row per span carrying new identity evidence (`span_key`) | Content-free correlation (`parent_key`, `span_user`, `resource_user`, `identity_links`, `call_links`) used to resolve unknown users. |
+| `daily_usage` | `(usage_date, username, agent, model)` | Materialized aggregate of non-duplicate calls: requests, tokens, cost, unpriced requests, latency totals, first/last seen. Rebuilt after each reconciliation. |
+| `store_state` | Single row | `ledger_version` (bumped on every ledger write) and `reconciled_version`, so every instance knows when `daily_usage` is stale. |
+| `teams`, `team_members` | Team name; one membership per user | Seeded from `tracker/team_assignments.py`; newly observed users are balanced across teams and persisted (`source = auto`). |
+| `catalog_agents`, `catalog_state` | One row per catalogue agent; single state row | Persisted AgentVerse catalogue served when GitHub is unavailable. |
+
+```text
+usage_events.duplicate_of ──► usage_events.event_key
+team_members.team         ──► teams.name
+usage_events ──(reconcile + GROUP BY)──► daily_usage
+```
+
+Timestamps are stored in UTC; `usage_date` is the reporting day in `DAILY_TZ`. Because state lives in the database (not process memory), multiple App Service instances share records, deduplication, and reconciliation results.
 
 Azure Monitor/Application Insights is optionally configured for service telemetry using `APPLICATIONINSIGHTS_CONNECTION_STRING`; it is separate from the usage event store.
 
@@ -59,7 +75,7 @@ Azure Monitor/Application Insights is optionally configured for service telemetr
 
 #### FastAPI service — `tracker/server.py`
 
-- Creates the usage store using `DATA_DIR` (default `data`).
+- Creates the database engine from `DATABASE_URL` (or SQLite in `DATA_DIR`) and the usage store.
 - Receives trace exports at `POST /v1/traces`.
 - Exposes usage, activity, agent-catalogue, GitHub metrics, health, and user-deletion endpoints.
 - Logs HTTP request metadata and can send application telemetry to Azure Monitor.
@@ -73,12 +89,11 @@ Azure Monitor/Application Insights is optionally configured for service telemetr
 
 #### Usage store — `tracker/store.py`
 
-- Replays `events.jsonl` during startup to reconstruct its in-memory state.
-- Deduplicates using each event's key.
-- Aggregates rows by `(date, user, agent, model)`.
-- Calculates daily request/token/cost totals and average latency.
-- Rewrites CSV projections through temporary files and file replacement.
-- Supports deleting a user's events by rewriting the ledger and replaying it.
+- Inserts unseen calls into `usage_events`, deduplicated by span key, and upserts span contexts.
+- Reconciles the full ledger lazily on read when `store_state` shows it is stale (and once per process start, so user-mapping changes apply).
+- Materializes `daily_usage` with a single `INSERT … SELECT … GROUP BY`; daily totals are queried from it.
+- Serves events with SQL filtering and pagination.
+- Supports deleting a user's calls, duplicate spans, identity evidence, and team membership in one transaction.
 
 Dates in usage rows are derived in the configured `DAILY_TZ` time zone (default `Asia/Kolkata`).
 
@@ -92,7 +107,7 @@ Dates in usage rows are derived in the configured `DAILY_TZ` time zone (default 
 #### Agent catalogue — `tracker/marketplace.py`
 
 - Loads catalogue data from its configured source.
-- Keeps a memory cache and persists a JSON cache at `DATA_DIR/marketplace_cache.json`.
+- Keeps a memory cache and persists the catalogue in the `catalog_agents` / `catalog_state` tables.
 - Returns freshness and error information along with the catalogue, and can serve cached data when refresh fails.
 
 ### 3.2 API design
@@ -113,17 +128,15 @@ Example response shape:
 {
   "currency": "USD",
   "rows": [],
-  "events": [],
   "teams": {}
 }
 ```
 
-- `rows`: daily aggregates grouped by date, user, agent, and model.
-- `events`: event-level usage data.
+- `rows`: daily aggregates grouped by date, user, agent, and model (from `daily_usage`).
 - `teams`: team names and user assignments.
 - `currency`: currency label used by the API.
 
-The endpoint constructs this response from the in-process usage store.
+Every endpoint declares a typed response model ([`tracker/schemas.py`](../tracker/schemas.py)); the full contract is browsable at `/docs` (OpenAPI). `days` (optional, ≥ 1) limits results to the last N days in `DAILY_TZ`, today included.
 
 #### Agent catalogue: `GET /api/v1/agents`
 
@@ -133,11 +146,13 @@ Returns the agent catalogue and metadata, including source, load time, stale sta
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/v1/activity` | Returns activity events; defaults to a limit of 10,000 |
-| `GET /api/v1/events` | Alias for the event feed |
+| `GET /api/v1/events?days=&limit=&offset=` | Reconciled individual calls with `total`; `limit` without `offset` returns the newest calls (`/api/v1/activity` is an alias) |
+| `GET /api/v1/usage/daily-totals?days=` | Daily totals across users, agents, and models |
+| `GET /api/v1/teams` | Team membership for observed users |
+| `POST /api/v1/usage/attributions` | Attributes unknown calls to verified users; requires the bearer token |
 | `DELETE /api/v1/usage/users/{username}` | Deletes a user's events; requires a configured bearer token |
 | `GET /api/v1/github/metrics` | Retrieves GitHub organization metrics through a separate integration |
-| `GET /api/v1/health` | Returns the service health status |
+| `GET /api/v1/health` | Service health, including a database connectivity check (503 if unavailable) |
 
 ### 3.3 Dashboard request sequence
 
@@ -166,16 +181,17 @@ An event records one usage-bearing span. Its fields include:
 key, timestamp, date, user, agent,
 request_model, response_model, model,
 input_tokens, output_tokens, total_tokens,
-latency_ms, cost, priced
+priced_as, latency_ms, cost, priced, duplicate_keys
 ```
 
 The aggregate key is `(date, user, agent, model)`. Aggregate values include request count, input/output/total tokens, cost, unpriced request count, first/last seen times, and average latency.
 
 ## 4. Current constraints and considerations
 
-- **Durability:** The repository shows local file writes, not a cloud database or blob integration. App Service persistence must be verified separately.
-- **Scale-out consistency:** Store state and deduplication are process-local. Multiple instances with separate files will not automatically share records or deduplication state.
-- **Response size:** `GET /api/v1/usage` returns all in-memory events as well as aggregate rows, so payload size can grow with event volume.
+- **Durability:** Set `DATABASE_URL` in App Service. Without it the service falls back to SQLite on the local filesystem, which is suitable only for development.
+- **Schema changes:** Tables are created with `create_all`, which does not alter existing tables; introduce a migration tool (e.g. Alembic) before changing columns.
+- **Reconciliation cost:** Reconciliation reads the whole ledger after each change. This is fast at current volumes but grows linearly with retained calls.
+- **Response size:** `GET /api/v1/events` without `limit` returns every call in range; use `days`/`limit`/`offset` for large ranges.
 - **API access:** The usage GET endpoint has no application-level authentication in this code. CORS is not an authentication mechanism; access should be controlled by an authenticated proxy or equivalent Azure controls if the data is private.
 - **Privacy:** User identity is included in events and dashboard responses. Telemetry capture settings and retention/access controls should be reviewed for the deployment.
 
@@ -183,7 +199,9 @@ The aggregate key is `(date, user, agent, model)`. Aggregate values include requ
 
 - Backend API and routes: [`tracker/server.py`](../tracker/server.py)
 - Span parsing: [`tracker/parser.py`](../tracker/parser.py)
-- File-backed store: [`tracker/store.py`](../tracker/store.py)
+- Database schema and engine: [`tracker/db.py`](../tracker/db.py)
+- Usage store: [`tracker/store.py`](../tracker/store.py)
+- API response models: [`tracker/schemas.py`](../tracker/schemas.py)
 - Dashboard data fetching: [`frontend/src/app/dashboard/page.tsx`](../frontend/src/app/dashboard/page.tsx)
 - Dashboard data utilities: [`frontend/src/lib/usage.ts`](../frontend/src/lib/usage.ts)
 - Agent catalogue cache: [`tracker/marketplace.py`](../tracker/marketplace.py)

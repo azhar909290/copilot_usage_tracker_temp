@@ -22,6 +22,9 @@ data/daily_usage.csv
 data/daily_totals.csv
 data/marketplace_cache.json
 data/team_assignments.json
+data/span_contexts.jsonl
+data/usage.db
+data/usage.db-*
 
 .DS_Store
 Thumbs.db

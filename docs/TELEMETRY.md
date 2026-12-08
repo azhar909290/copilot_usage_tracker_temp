@@ -163,7 +163,7 @@ user attributes are `user.name`, `enduser.id`, `user.id`, `github.actor`,
 `enduser.pseudo.id`, `copilot.user`, `copilot.user.login`, and `copilot.actor`.
 
 The parser caches earlier batches, while the store independently reconciles the
-whole retained ledger against `span_contexts.jsonl` (only spans that add new
+whole retained ledger against the `span_contexts` table (only spans that add new
 identity evidence are retained). Reconciliation runs when data is read, not on
 every upload. This includes parent/trace,
 conversation/session, explicit user IDs/OIDs, and unique service-instance IDs.
@@ -199,7 +199,7 @@ Application Insights application:
 venv/bin/python -m scripts.reconcile_workspace \
   --app-id <Application-Insights-AppId> \
   --start 2026-11-26T00:00:00+00:00 --end 2026-11-28T00:00:00+00:00 \
-  --data-dir data --save-export /secure/path/workspace-rows.json
+  --save-export /secure/path/workspace-rows.json
 ```
 
 This previews repairs using a temporary ledger. It queries **all** traces,
@@ -296,7 +296,7 @@ and model and include `requests`, `input_tokens`, `output_tokens`, `total_tokens
 `cost`, `latency_ms_total`, `latency_requests`, and `latency_ms_avg`.
 Rows also include `first_seen` and `last_seen`: the earliest and latest call
 start timestamps in each daily group, normalized to UTC. These fields are also
-included in `daily_usage.csv` and dashboard CSV exports. The Activity table
+included in `GET /api/v1/usage` rows and dashboard CSV exports. The Activity table
 displays both in the browser's local timezone, and Recent activity shows the
 last call time and sorts by it. Daily grouping still uses `DAILY_TZ` (UTC by
 default), so the local call date may differ from the group's date. Historical
