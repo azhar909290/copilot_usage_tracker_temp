@@ -1,15 +1,16 @@
-"""Print daily cost per day / agent / model from the usage database."""
+"""Print daily cost per day / agent / model from data/daily_usage.csv."""
+import csv
+import sys
 from collections import defaultdict
 
-from tracker.db import database_url
-from tracker.store import UsageStore
-
-rows = UsageStore(database_url()).summary()
+path = sys.argv[1] if len(sys.argv) > 1 else "data/daily_usage.csv"
 by_day = defaultdict(float)
 by_agent = defaultdict(float)
+with open(path, newline="", encoding="utf-8") as f:
+    rows = list(csv.DictReader(f))
 for r in rows:
-    by_day[r["date"]] += r["cost"]
-    by_agent[(r["date"], r["agent"], r["model"])] += r["cost"]
+    by_day[r["date"]] += float(r["cost"])
+    by_agent[(r["date"], r["agent"], r["model"])] += float(r["cost"])
 for d in sorted(by_day):
     print(f"{d}  total ${by_day[d]:.4f}")
     for (dd, agent, model), c in sorted(by_agent.items()):

@@ -1,3 +1,4 @@
+import csv
 import json
 import tempfile
 import unittest
@@ -5,7 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tracker.db import sqlite_url
 from tracker.store import UsageStore
 from tracker.parser import parse_spans, span_contexts
 from tracker.pricing import PriceBook
@@ -62,7 +62,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_wrapper_duplicate_reconciles_across_batches_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             wrapper = event("duplicate:wrapper", "alice", 77005)
             wrapper.update(agent="copilotLanguageModelWrapper", model="claude-opus-4-6",
                            timestamp="2026-10-09T06:00:00.050+00:00", latency_ms=71080)
@@ -75,24 +75,14 @@ class UsageStoreTests(unittest.TestCase):
             self.assertEqual(store.get_events()[0]["key"], provider["key"])
             self.assertEqual(store.get_events()[0]["duplicate_keys"], [wrapper["key"]])
             self.assertEqual(store.summary()[0]["total_tokens"], 77015)
-            self.assertEqual(UsageStore(sqlite_url(directory)).get_events(), store.get_events())
-            self.assertEqual(len(store.ledger()[0]), 2)
+            self.assertEqual(UsageStore(directory).get_events(), store.get_events())
+            self.assertEqual(len(store.events_path.read_text().splitlines()), 2)
             self.assertEqual(store.delete_user("alice"), 2)
-            self.assertEqual(UsageStore(sqlite_url(directory)).event_count(), 0)
-
-    def test_instances_sharing_a_database_see_each_others_writes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            reader = UsageStore(sqlite_url(directory))
-            self.assertEqual(reader.summary(), [])
-            writer = UsageStore(sqlite_url(directory))
-            writer.add_events([event("a", "alice", 100)])
-            self.assertEqual([r["user"] for r in reader.summary()], ["alice"])
-            writer.delete_user("alice")
-            self.assertEqual(reader.event_count(), 0)
+            self.assertEqual(UsageStore(directory).event_count(), 0)
 
     def test_identical_tokens_do_not_merge_people_calls_or_ambiguous_wrappers(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             wrapper = event("wrapper", "alice", 100)
             wrapper.update(agent="copilotLanguageModelWrapper",
                            timestamp="2026-10-09T06:00:00+00:00", latency_ms=1000)
@@ -122,20 +112,20 @@ class UsageStoreTests(unittest.TestCase):
             attribute("gen_ai.usage.input_tokens", 100),
         ])
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             for payload in (anonymous, unrelated):
                 store.add_events(parse_spans(payload, PriceBook()), span_contexts(payload))
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             self.assertEqual([e["user"] for e in store.get_events()], ["unknown", "unknown"])
             self.assertEqual(store.add_events([], span_contexts(known)), 0)
             self.assertEqual([e["user"] for e in store.get_events()], ["alice", "unknown"])
-            self.assertEqual(UsageStore(sqlite_url(directory)).get_events(), store.get_events())
+            self.assertEqual(UsageStore(directory).get_events(), store.get_events())
             conflicting = batch("conflicting-oid", "root", [
                 attribute("oid", "account-123"), attribute("user.name", "bob"),
             ])
             store.add_events([], span_contexts(conflicting))
             self.assertEqual([e["user"] for e in store.get_events()], ["unknown", "unknown"])
-            self.assertEqual(UsageStore(sqlite_url(directory)).get_events(), store.get_events())
+            self.assertEqual(UsageStore(directory).get_events(), store.get_events())
 
     def test_workspace_replay_is_idempotent_and_reports_unrepairable_legacy_rows(self):
         from scripts.reconcile_workspace import replay_records
@@ -151,7 +141,7 @@ class UsageStoreTests(unittest.TestCase):
             {"message": "gen_ai_agent_call", "customDimensions": {"user": "unknown"}},
         ]
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             result = replay_records(store, rows)
             self.assertEqual(result["raw_events_added"], 1)
             self.assertEqual(result["legacy_rows_without_replay_record"], 1)
@@ -162,7 +152,7 @@ class UsageStoreTests(unittest.TestCase):
     def test_timing_match_requires_nested_spans_starting_within_two_seconds(self):
         for gap, expected in ((2.0, 1), (2.001, 2)):
             with self.subTest(gap=gap), tempfile.TemporaryDirectory() as directory:
-                store = UsageStore(sqlite_url(directory))
+                store = UsageStore(directory)
                 provider = event("provider", "alice", 100)
                 provider.update(agent="copilot", timestamp="2026-10-09T06:00:00+00:00",
                                 latency_ms=10_000)
@@ -174,7 +164,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_request_match_preserves_named_agent_and_repairs_unknown_duplicate(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             wrapper = event("request:wrapper", "alice", 100)
             wrapper.update(agent="Reviewer", correlation={
                 "key": wrapper["key"], "span_agent": "copilotLanguageModelWrapper",
@@ -193,7 +183,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_daily_call_times_use_event_timestamps_and_survive_replay(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             first = event("first", "alice", 100)
             first["timestamp"] = "2026-10-09T12:00:00+05:30"
             last = event("last", "alice", 200)
@@ -205,11 +195,15 @@ class UsageStoreTests(unittest.TestCase):
             self.assertEqual(row["last_seen"], "2026-10-09T08:00:00+00:00")
             self.assertEqual(row["requests"], 3)
             self.assertEqual(row["total_tokens"], 380)
-            self.assertEqual(UsageStore(sqlite_url(directory)).summary(), [row])
+            self.assertEqual(UsageStore(directory).summary(), [row])
+            with open(store.daily_path, newline="", encoding="utf-8") as source:
+                csv_row = next(csv.DictReader(source))
+            self.assertEqual(csv_row["first_seen"], row["first_seen"])
+            self.assertEqual(csv_row["last_seen"], row["last_seen"])
 
     def test_legacy_events_do_not_invent_call_times(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             store.add_events([event("legacy", "alice", 100)])
             row = store.summary()[0]
             self.assertIsNone(row["first_seen"])
@@ -217,7 +211,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_agent_totals_latency_and_legacy_replay(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             planner = event("planner", "alice", 100)
             planner.update(agent="Planner", latency_ms=250.0)
             reviewer = event("reviewer", "alice", 200)
@@ -231,11 +225,11 @@ class UsageStoreTests(unittest.TestCase):
             self.assertEqual(rows["Planner"]["latency_ms_avg"], 250.0)
             self.assertEqual(rows["Reviewer"]["total_tokens"], 210)
             self.assertEqual(rows["Reviewer"]["latency_ms_avg"], 500.0)
-            self.assertEqual(UsageStore(sqlite_url(directory)).summary(), store.summary())
+            self.assertEqual(UsageStore(directory).summary(), store.summary())
 
     def test_delete_user_rebuilds_ledger_and_summaries(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             events = [
                 event("alice-1", "alice", 100),
                 event("alice-2", "alice", 200),
@@ -246,15 +240,24 @@ class UsageStoreTests(unittest.TestCase):
 
             self.assertEqual(store.delete_user("alice"), 2)
             self.assertEqual({row["user"] for row in store.summary()}, {"alice2", "bob"})
-            self.assertEqual([e["user"] for e in store.ledger()[0]], ["alice2", "bob"])
-            self.assertEqual(store.daily_totals()[0]["input_tokens"], 700)
+            self.assertEqual(
+                [json.loads(line)["user"] for line in store.events_path.read_text().splitlines()],
+                ["alice2", "bob"],
+            )
 
-            reloaded = UsageStore(sqlite_url(directory))
+            with open(store.daily_path, newline="", encoding="utf-8") as summary_file:
+                daily_rows = list(csv.DictReader(summary_file))
+            self.assertEqual({row["user"] for row in daily_rows}, {"alice2", "bob"})
+            with open(store.totals_path, newline="", encoding="utf-8") as totals_file:
+                totals = list(csv.DictReader(totals_file))
+            self.assertEqual(totals[0]["input_tokens"], "700")
+
+            reloaded = UsageStore(directory)
             self.assertEqual({row["user"] for row in reloaded.summary()}, {"alice2", "bob"})
 
     def test_delete_user_returns_zero_when_user_has_no_events(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             store.add_events([event("bob-1", "bob", 100)])
 
             self.assertEqual(store.delete_user("alice"), 0)
@@ -262,7 +265,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_get_events_returns_all_individual_calls(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             e1 = event("call-1", "alice", 100)
             e2 = event("call-2", "bob", 200)
             store.add_events([e1, e2])
@@ -273,12 +276,12 @@ class UsageStoreTests(unittest.TestCase):
             self.assertEqual(events[1]["key"], "call-2")
 
             # Check survival across store reload
-            reloaded = UsageStore(sqlite_url(directory))
+            reloaded = UsageStore(directory)
             self.assertEqual(len(reloaded.get_events()), 2)
 
     def test_store_normalizes_aliases_and_merges_duplicates_on_replay(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             # Both 125191 and san-bha refer to the same user
             e1 = event("call-emp", "125191", 100)
             e2 = event("call-git", "san-bha", 200)
@@ -292,7 +295,7 @@ class UsageStoreTests(unittest.TestCase):
             self.assertEqual(summary[0]["input_tokens"], 300)
 
             # Check that replaying from events.jsonl also consolidates
-            reloaded = UsageStore(sqlite_url(directory))
+            reloaded = UsageStore(directory)
             rel_summary = reloaded.summary()
             self.assertEqual(len(rel_summary), 1)
             self.assertEqual(rel_summary[0]["user"], "san-bha")
@@ -305,11 +308,11 @@ class UsageStoreTests(unittest.TestCase):
                     "resource_attributes": {"session.id": session, "process.user.name": "K"}}
 
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             store.add_events([legacy("t1:a", "s1"), legacy("t2:b", "s1"),
                               legacy("t3:c", "s2")])
             self.assertEqual(store.assign_users({"t1:a": "125191", "missing": "x"}), 1)
-            users = {e["key"]: e["user"] for e in UsageStore(sqlite_url(directory)).get_events()}
+            users = {e["key"]: e["user"] for e in UsageStore(directory).get_events()}
         self.assertEqual(users, {"t1:a": "san-bha", "t2:b": "san-bha", "t3:c": "unknown"})
 
     def test_workspace_attributions_require_a_single_batch_or_ip_user(self):
@@ -335,7 +338,7 @@ class UsageStoreTests(unittest.TestCase):
             ]}],
         }]}
         with tempfile.TemporaryDirectory() as directory:
-            store = UsageStore(sqlite_url(directory))
+            store = UsageStore(directory)
             novel = store.novel_contexts(span_contexts(payload))
             self.assertEqual([c["key"] for c in novel], ["t:a", "u:c"])
             store.add_events([], novel)

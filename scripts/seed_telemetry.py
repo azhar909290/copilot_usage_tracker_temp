@@ -2,7 +2,7 @@
 """Generates fabricated historical telemetry for previous dates (10M - 40M tokens/day).
 
 Can either:
-1. Write directly to the usage database (DATABASE_URL or local SQLite) using UsageStore (--direct).
+1. Write directly to the local data/ ledger using UsageStore (--direct).
 2. Send OTLP/JSON batches over HTTP to /v1/traces (--endpoint).
 """
 import argparse
@@ -15,7 +15,6 @@ import urllib.request
 
 from tracker.pricing import PriceBook
 from tracker.parser import parse_spans
-from tracker.db import database_url
 from tracker.store import UsageStore
 from tracker.user_mapping import TEAM_GITHUB_USERS
 
@@ -173,7 +172,7 @@ def main():
     parser.add_argument(
         "--direct",
         action="store_true",
-        help="Directly write events into the usage database without HTTP.",
+        help="Directly write events into data/ without HTTP.",
     )
     parser.add_argument(
         "--days",
@@ -209,13 +208,13 @@ def main():
 
     if args.direct:
         price_book = PriceBook()
-        store = UsageStore(database_url())
+        store = UsageStore("data")
         total_added = 0
         for payload in batches:
             events = parse_spans(payload, price_book)
             added = store.add_events(events)
             total_added += added
-        print(f"Successfully wrote {total_added} events directly to the usage database!")
+        print(f"Successfully wrote {total_added} events directly to data/events.jsonl and data/daily_usage.csv!")
         return
 
     # HTTP Push mode

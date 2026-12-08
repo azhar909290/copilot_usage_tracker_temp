@@ -11,37 +11,12 @@ from time import monotonic
 
 import requests
 import yaml
-from sqlalchemy import delete, insert, select
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
 
-from tracker.db import catalog_agents, catalog_state, init_schema
-
-REPOSITORY = "tthctoinnovation/atlex-devjourney"
+REPOSITORY = "tthctoinnovation/agentverse-devjourney"
 REPOSITORY_URL = f"https://github.com/{REPOSITORY}"
 DEFAULT_MARKETPLACE_URL = f"https://api.github.com/repos/{REPOSITORY}/git/trees/HEAD?recursive=1"
-CACHE_VERSION = 4
+CACHE_VERSION = 2
 log = logging.getLogger("agent_marketplace")
-
-
-def _agent_catalogue(identifier: str, details: dict) -> str | None:
-    """Derive the Agent Journey stage/category from agent ID prefix or manifest metadata."""
-    lower_id = identifier.lower()
-    if match := re.match(r"^(a[12456])\.\d+(?:-|$)", lower_id):
-        return match.group(1).upper()
-    if re.match(r"^uc\d+(?:-|$)", lower_id):
-        return "UC"
-    if re.match(r"^x\d+(?:-|$)", lower_id):
-        return "X"
-
-    ref = str(details.get("catalogue_ref") or "").strip()
-    if ref and not ref.lower().startswith("none"):
-        if stage := re.search(r"\b(A[12456])\b", ref, re.IGNORECASE):
-            return stage.group(1).upper()
-        if ref.upper().startswith("USE CASE"):
-            return "UC"
-        return ref
-    return None
 
 
 def _headers() -> dict[str, str]:
@@ -170,7 +145,6 @@ def _load_agents(source_url: str) -> list[dict]:
                 "url": f"{REPOSITORY_URL}/blob/{revision}/{path}",
                 "kind": "agent",
                 "has_definition": True,
-                "catalogue": _agent_catalogue(identifier, details),
                 "skills": [
                     skill["name"] for skill in skills
                     if isinstance(skill, dict) and isinstance(skill.get("name"), str)
@@ -202,10 +176,9 @@ def _load_agents(source_url: str) -> list[dict]:
 
 
 class MarketplaceCatalog:
-    def __init__(self, target: Engine | str | Path):
+    def __init__(self, cache_path: str):
         self.source_url = DEFAULT_MARKETPLACE_URL
-        self.engine: Engine | None = target if isinstance(target, Engine) else None
-        self.cache_path: Path | None = None if self.engine is not None else Path(target)
+        self.cache_path = Path(cache_path)
         self.ttl = max(0, int(os.getenv("AGENT_MARKETPLACE_TTL", "300")))
         self._lock = threading.Lock()
         self._agents: list[dict] = []
@@ -213,53 +186,10 @@ class MarketplaceCatalog:
         self._loaded_monotonic = 0.0
         self._last_attempt = 0.0
         self._error: str | None = None
-        if self.engine is not None:
-            init_schema(self.engine)
         self._read_cache()
 
     def _read_cache(self) -> None:
-        if self.engine is not None:
-            try:
-                with self.engine.connect() as connection:
-                    state = connection.execute(
-                        select(catalog_state).where(catalog_state.c.id == 1)
-                    ).first()
-                    if state is None:
-                        return
-                    if (state.source != self.source_url
-                            or state.schema_version != CACHE_VERSION):
-                        log.info("catalog_cache_ignored reason=source_changed")
-                        return
-                    rows = connection.execute(
-                        select(catalog_agents).order_by(catalog_agents.c.position)
-                    ).all()
-                    self._agents = [
-                        {
-                            "id": row.agent_id,
-                            "name": row.name,
-                            "display_name": row.display_name,
-                            "description": row.description,
-                            "argument_hint": row.argument_hint,
-                            "plugin_id": row.plugin_id,
-                            "plugin_name": row.plugin_name,
-                            "version": row.version,
-                            "status": row.status,
-                            "path": row.path,
-                            "url": row.url,
-                            "kind": row.kind,
-                            "has_definition": row.has_definition,
-                            "skills": list(row.skills or []),
-                            "catalogue": row.catalogue,
-                        }
-                        for row in rows
-                    ]
-                    self._loaded_at = state.loaded_at.astimezone(timezone.utc).isoformat()
-                    self._loaded_monotonic = monotonic() - self.ttl
-            except (SQLAlchemyError, ValueError, TypeError) as error:
-                log.warning("catalog_cache_unreadable error=%s", error)
-            return
-
-        if not self.cache_path or not self.cache_path.exists():
+        if not self.cache_path.exists():
             return
         try:
             cached = json.loads(self.cache_path.read_text(encoding="utf-8"))
@@ -279,62 +209,6 @@ class MarketplaceCatalog:
         except (OSError, ValueError, KeyError, TypeError) as error:
             log.warning("catalog_cache_unreadable error=%s", error)
 
-    def save(self, agents: list[dict], loaded_at: datetime | None = None) -> None:
-        timestamp = loaded_at or datetime.now(timezone.utc)
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        else:
-            timestamp = timestamp.astimezone(timezone.utc)
-        loaded_iso = timestamp.isoformat()
-
-        if self.engine is not None:
-            with self.engine.begin() as connection:
-                connection.execute(delete(catalog_agents))
-                connection.execute(delete(catalog_state))
-                connection.execute(insert(catalog_state).values(
-                    id=1,
-                    source=self.source_url,
-                    schema_version=CACHE_VERSION,
-                    loaded_at=timestamp,
-                ))
-                if agents:
-                    connection.execute(insert(catalog_agents), [
-                        {
-                            "agent_id": str(agent["id"]),
-                            "position": position,
-                            "name": str(agent.get("name") or agent["id"]),
-                            "display_name": str(agent.get("display_name") or agent.get("name") or agent["id"]),
-                            "description": str(agent.get("description") or ""),
-                            "argument_hint": str(agent.get("argument_hint") or ""),
-                            "plugin_id": str(agent.get("plugin_id") or REPOSITORY),
-                            "plugin_name": str(agent.get("plugin_name") or "AgentVerse DevJourney"),
-                            "version": str(agent.get("version") or ""),
-                            "status": str(agent.get("status") or ""),
-                            "path": str(agent.get("path") or ""),
-                            "url": str(agent.get("url") or REPOSITORY_URL),
-                            "kind": str(agent.get("kind") or "agent"),
-                            "has_definition": bool(agent.get("has_definition", False)),
-                            "skills": list(agent.get("skills") or []),
-                            "catalogue": agent.get("catalogue"),
-                        }
-                        for position, agent in enumerate(agents)
-                    ])
-        elif self.cache_path is not None:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.cache_path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps({"source": self.source_url, "version": CACHE_VERSION,
-                            "loaded_at": loaded_iso,
-                            "agents": agents}, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(temporary, self.cache_path)
-
-        self._agents = list(agents)
-        self._loaded_at = loaded_iso
-        self._loaded_monotonic = monotonic()
-        self._error = None
-
     def get(self) -> dict:
         with self._lock:
             now = monotonic()
@@ -346,9 +220,22 @@ class MarketplaceCatalog:
             self._last_attempt = now
             try:
                 agents = _load_agents(self.source_url)
-                self.save(agents)
+                loaded_at = datetime.now(timezone.utc).isoformat()
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.cache_path.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps({"source": self.source_url, "version": CACHE_VERSION,
+                                "loaded_at": loaded_at,
+                                "agents": agents}, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(temporary, self.cache_path)
+                self._agents = agents
+                self._loaded_at = loaded_at
+                self._loaded_monotonic = monotonic()
+                self._error = None
                 log.info("catalog_refresh_succeeded agent_count=%d", len(agents))
-            except (OSError, ValueError, requests.RequestException, yaml.YAMLError, SQLAlchemyError) as error:
+            except (OSError, ValueError, requests.RequestException, yaml.YAMLError) as error:
                 self._error = str(error)
                 status = getattr(getattr(error, "response", None), "status_code", None)
                 log.warning(

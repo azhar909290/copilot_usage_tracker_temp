@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timedelta
@@ -11,7 +12,6 @@ from pathlib import Path
 
 import requests
 
-from tracker.db import database_url, sqlite_url
 from tracker.store import UsageStore
 from tracker.user_mapping import normalize_user
 
@@ -100,7 +100,7 @@ def replay_records(store: UsageStore, rows: list[dict]) -> dict:
         "calls_after": store.event_count(),
         "duplicate_spans_excluded": sum(len(e.get("duplicate_keys", []))
                                         for e in store.get_events()),
-        "unknown_calls_remaining": store.unknown_event_count(),
+        "unknown_calls_remaining": sum(e["user"] == "unknown" for e in store.get_events()),
     }
 
 
@@ -153,12 +153,10 @@ def main():
                         "reads USER_DATA_DELETE_TOKEN")
     parser.add_argument("--start", type=aware_datetime)
     parser.add_argument("--end", type=aware_datetime)
-    parser.add_argument("--database-url", default=None,
-                        help="Defaults to DATABASE_URL, else sqlite in DATA_DIR")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--save-export", type=Path, help="Save all fetched rows for inspection")
     parser.add_argument("--apply", action="store_true", help="Write repairs; stop the receiver first")
     args = parser.parse_args()
-    url = args.database_url or database_url()
     if args.attributions:
         assignments, ambiguous = attributions_from_export(load_rows(args.attributions))
         result = {"assignable_calls": len(assignments), "ambiguous_groups": ambiguous}
@@ -171,7 +169,7 @@ def main():
             response.raise_for_status()
             result.update(response.json())
         elif args.apply:
-            store = UsageStore(url)
+            store = UsageStore(str(args.data_dir))
             result["assigned"] = store.assign_users(assignments)
         print(json.dumps({"applied": args.apply, **result}, indent=2))
         return
@@ -184,15 +182,14 @@ def main():
     if args.save_export:
         args.save_export.write_text(json.dumps(rows), encoding="utf-8")
     if args.apply:
-        result = replay_records(UsageStore(url), rows)
+        result = replay_records(UsageStore(str(args.data_dir)), rows)
     else:
-        # Preview against a throwaway copy of the ledger.
-        events, contexts = UsageStore(url).ledger()
         with tempfile.TemporaryDirectory() as directory:
-            preview = UsageStore(sqlite_url(directory))
-            preview.add_events(events, contexts)
-            result = replay_records(preview, rows)
-            preview.engine.dispose()
+            for name in ("events.jsonl", "span_contexts.jsonl"):
+                source_path = args.data_dir / name
+                if source_path.exists():
+                    shutil.copy2(source_path, Path(directory) / name)
+            result = replay_records(UsageStore(directory), rows)
     print(json.dumps({"applied": args.apply, **result}, indent=2))
 
 

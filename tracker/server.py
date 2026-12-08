@@ -8,21 +8,15 @@ import os
 import threading
 import time
 import uuid
-from typing import Annotated
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from google.protobuf.json_format import MessageToDict
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
-
-from tracker import schemas
-from tracker.db import create_db_engine, database_url
 from tracker.parser import parse_spans, span_contexts
 from tracker.github_metrics import GitHubMetrics, GitHubMetricsError
 from tracker.marketplace import MarketplaceCatalog
@@ -75,10 +69,8 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 prices = PriceBook()
-engine = create_db_engine(database_url())
-log.info("database_connected dialect=%s", engine.dialect.name)
-store = UsageStore(engine)
-marketplace = MarketplaceCatalog(engine)
+store = UsageStore(os.getenv("DATA_DIR", "data"))
+marketplace = MarketplaceCatalog(os.path.join(store.dir, "marketplace_cache.json"))
 github_metrics = GitHubMetrics()
 ingest_lock = threading.Lock()
 
@@ -140,7 +132,7 @@ async def traces(request: Request):
     with ingest_lock:
         events = parse_spans(payload, prices)
         contexts = store.novel_contexts(span_contexts(payload))
-        known_keys = store.known_keys([e["key"] for e in events])
+        known_keys = store.event_keys()
         added = store.add_events(events, contexts)
         # Raw, content-free records allow workspace-wide replay independently of arrival order.
         for context in contexts:
@@ -216,56 +208,22 @@ async def ignore(request: Request):
     return Response(content="{}", media_type="application/json")
 
 
-Days = Annotated[int | None, Query(
-    ge=1, le=3660, description="Only include the last N days (in DAILY_TZ), today included",
-)]
-
-
-def _since(days: int | None):
-    if days is None:
-        return None
-    return datetime.now(DAILY_TZ).date() - timedelta(days=days - 1)
-
-
 @app.get("/usage", include_in_schema=False)
 @app.get(
     "/api/v1/usage",
     name="get_usage_summary",
     operation_id="get_usage_summary",
     tags=["Usage"],
-    response_model=schemas.UsageSummary,
-    summary="Daily usage per user, agent and model",
 )
-def usage(days: Days = None):
+def usage(days: int | None = None):
+    since = None
+    if days is not None and days > 0:
+        since = (datetime.now(DAILY_TZ).date() - timedelta(days=days - 1)).isoformat()
     return {
         "currency": prices.currency,
-        "rows": store.summary(since=_since(days)),
+        "rows": store.summary(since=since),
         "teams": store.get_teams(),
     }
-
-
-@app.get(
-    "/api/v1/usage/daily-totals",
-    name="get_daily_totals",
-    operation_id="get_daily_totals",
-    tags=["Usage"],
-    response_model=schemas.DailyTotals,
-    summary="Daily usage across all users, agents and models",
-)
-def daily_totals(days: Days = None):
-    return {"currency": prices.currency, "rows": store.daily_totals(since=_since(days))}
-
-
-@app.get(
-    "/api/v1/teams",
-    name="get_teams",
-    operation_id="get_teams",
-    tags=["Usage"],
-    response_model=schemas.Teams,
-    summary="Team membership of observed users",
-)
-def get_teams():
-    return store.get_teams()
 
 
 @app.get("/activity", include_in_schema=False)
@@ -275,24 +233,17 @@ def get_teams():
     name="get_activity_events",
     operation_id="get_activity_events",
     tags=["Usage"],
-    response_model=schemas.CallEvents,
-    include_in_schema=False,
 )
 @app.get(
     "/api/v1/events",
     name="get_events",
     operation_id="get_events",
     tags=["Usage"],
-    response_model=schemas.CallEvents,
-    summary="Individual reconciled LLM calls",
 )
-def activity_events(
-    limit: Annotated[int | None, Query(
-        ge=1, description="Page size; without an offset, returns the newest calls")] = None,
-    offset: Annotated[int, Query(ge=0, description="Calls to skip, oldest first")] = 0,
-    days: Days = None,
-):
-    since = _since(days)
+def activity_events(limit: int | None = None, offset: int = 0, days: int | None = None):
+    since = None
+    if days is not None and days > 0:
+        since = (datetime.now(DAILY_TZ).date() - timedelta(days=days - 1)).isoformat()
     return {
         "currency": prices.currency,
         "total": store.event_count(since=since),
@@ -320,8 +271,6 @@ def _require_admin(authorization: str | None) -> None:
     name="delete_user_usage",
     operation_id="delete_user_usage",
     tags=["Usage"],
-    response_model=schemas.DeletedUser,
-    summary="Delete all usage and identity evidence for a user (admin)",
 )
 def delete_user_usage(username: str, authorization: str | None = Header(default=None)):
     _require_admin(authorization)
@@ -334,8 +283,6 @@ def delete_user_usage(username: str, authorization: str | None = Header(default=
     name="assign_call_users",
     operation_id="assign_call_users",
     tags=["Usage"],
-    response_model=schemas.AttributionResult,
-    summary="Attribute unknown calls to verified users (admin)",
 )
 def assign_call_users(assignments: dict[str, str],
                       authorization: str | None = Header(default=None)):
@@ -343,7 +290,8 @@ def assign_call_users(assignments: dict[str, str],
     _require_admin(authorization)
     with ingest_lock:
         assigned = store.assign_users(assignments)
-    return {"assigned": assigned, "unknown_calls_remaining": store.unknown_event_count()}
+    unknown = sum(e["user"] == "unknown" for e in store.get_events())
+    return {"assigned": assigned, "unknown_calls_remaining": unknown}
 
 
 @app.get("/agents", include_in_schema=False)
@@ -352,8 +300,6 @@ def assign_call_users(assignments: dict[str, str],
     name="get_marketplace_agents",
     operation_id="get_marketplace_agents",
     tags=["Agents"],
-    response_model=schemas.Catalog,
-    summary="AgentVerse agent catalogue",
 )
 def agents():
     return marketplace.get()
@@ -392,14 +338,6 @@ async def warm_caches():
     name="get_service_health",
     operation_id="get_service_health",
     tags=["System"],
-    response_model=schemas.Health,
-    responses={503: {"description": "Database unavailable"}},
 )
 def health():
-    try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-    except SQLAlchemyError as error:
-        log.warning("health_database_unavailable error=%s", error)
-        raise HTTPException(status_code=503, detail="Database unavailable") from error
-    return {"ok": True, "database": engine.dialect.name}
+    return {"ok": True}

@@ -82,7 +82,6 @@ DEFAULT_USER_MAPPINGS = {
     "2869784": "Hariharan07082002",
     "2862531": "Ashik1598753",
     "2584949": "Skamalesh16",
-    "KamaleshS": "Skamalesh16",
     "2814343": "parth-bisht-tcs",
     "rajasekars": "rajasekar1809",
     "2870831": "rajasekar1809",
@@ -107,9 +106,6 @@ DEFAULT_USER_MAPPINGS = {
     "2864216": "abhishek125-sudo",
     "154288": "njpp",
     "Reetika": "reetika-31",
-    "2863584": "shanmukh-987",
-    "KamaleshS": "Skamalesh16",
-    "3192708": "Srivatsan133",
 
 }
 
