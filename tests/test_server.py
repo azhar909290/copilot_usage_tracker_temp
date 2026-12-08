@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import HTTPException
 
 from tracker import server
+from tracker.db import sqlite_url
 from tracker.store import UsageStore
 from tracker.telemetry import AgentTelemetry
 from tracker.teams import TEAM_NAMES
@@ -32,7 +33,7 @@ class AgentTelemetryTests(unittest.TestCase):
         parent = {"traceId": "late-server-user", "spanId": "root",
                   "attributes": [attribute("user.name", "alice")]}
         with tempfile.TemporaryDirectory() as directory:
-            usage_store = UsageStore(directory)
+            usage_store = UsageStore(sqlite_url(directory))
             with patch.object(server, "store", usage_store), patch.object(server, "log") as log:
                 asyncio.run(server.traces(request([child, child])))
                 self.assertEqual(usage_store.get_events()[0]["user"], "unknown")
@@ -42,7 +43,7 @@ class AgentTelemetryTests(unittest.TestCase):
             messages = [call.args[0] for call in log.info.call_args_list]
             self.assertEqual(messages.count("gen_ai_usage_record"), 1)
             self.assertEqual(messages.count("gen_ai_agent_call"), 1)
-            self.assertEqual(UsageStore(directory).get_events()[0]["user"], "alice")
+            self.assertEqual(UsageStore(sqlite_url(directory)).get_events()[0]["user"], "alice")
 
     def test_sdk_exports_agent_metrics_through_protobuf_receiver(self):
         batches = []
@@ -63,7 +64,7 @@ class AgentTelemetryTests(unittest.TestCase):
         self.addCleanup(worker.join)
         self.addCleanup(collector.shutdown)
         with tempfile.TemporaryDirectory() as directory:
-            usage_store = UsageStore(directory)
+            usage_store = UsageStore(sqlite_url(directory))
             with patch.object(server, "store", usage_store):
                 endpoint = f"http://127.0.0.1:{collector.server_port}/v1/traces"
                 with AgentTelemetry(endpoint=endpoint) as telemetry:
@@ -113,7 +114,7 @@ class DeleteUserUsageTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.original_store = server.store
-        server.store = UsageStore(self.temp_dir.name)
+        server.store = UsageStore(sqlite_url(self.temp_dir.name))
 
     def tearDown(self):
         server.store = self.original_store
@@ -137,7 +138,7 @@ class DeleteUserUsageTests(unittest.TestCase):
 class TeamUsageApiTests(unittest.TestCase):
     def test_events_endpoint_returns_all_events_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
-            usage_store = UsageStore(directory)
+            usage_store = UsageStore(sqlite_url(directory))
             usage_store.add_events([event(f"k{i}", "alice", 1) for i in range(10_001)])
             with patch.object(server, "store", usage_store):
                 payload = server.activity_events()
@@ -146,7 +147,7 @@ class TeamUsageApiTests(unittest.TestCase):
 
     def test_usage_includes_stable_canonical_demo_memberships(self):
         with tempfile.TemporaryDirectory() as directory:
-            usage_store = UsageStore(directory)
+            usage_store = UsageStore(sqlite_url(directory))
             usage_store.add_events([
                 event("alias", "2860041", 100),
                 event("canonical", "eswarasai-25", 200),
@@ -158,6 +159,39 @@ class TeamUsageApiTests(unittest.TestCase):
                 self.assertTrue(payload["teams"]["demo"])
                 self.assertEqual(list(payload["teams"]["assignments"]), ["eswarasai-25"])
                 self.assertEqual(server.usage()["teams"], payload["teams"])
+
+
+class UsageHttpApiTests(unittest.TestCase):
+    def test_typed_endpoints_serve_reconciled_data_from_the_database(self):
+        from fastapi.testclient import TestClient
+
+        today = server.datetime.now(server.DAILY_TZ).date().isoformat()
+        with tempfile.TemporaryDirectory() as directory:
+            usage_store = UsageStore(sqlite_url(directory))
+            calls = [dict(event(f"k{i}", "alice", 100), date=today, latency_ms=10.0)
+                     for i in range(3)]
+            calls.append(dict(event("old", "bob", 50), date="2020-01-01"))
+            usage_store.add_events(calls)
+            with patch.object(server, "store", usage_store):
+                client = TestClient(server.app)
+                totals = client.get("/api/v1/usage/daily-totals", params={"days": 7}).json()
+                page = client.get("/api/v1/events", params={"limit": 2}).json()
+                usage = client.get("/api/v1/usage", params={"days": 7}).json()
+                invalid = client.get("/api/v1/events", params={"days": 0})
+                health = client.get("/api/v1/health").json()
+
+        self.assertEqual(totals["rows"], [{
+            "date": today, "requests": 3, "input_tokens": 300, "output_tokens": 30,
+            "total_tokens": 330, "cost": 0.03,
+        }])
+        self.assertEqual(page["total"], 4)
+        self.assertEqual([e["key"] for e in page["events"]], ["k2", "old"])
+        self.assertEqual(page["events"][0]["duplicate_keys"], [])
+        self.assertEqual([(r["user"], r["requests"], r["latency_ms_avg"]) for r in usage["rows"]],
+                         [("alice", 3, 10.0)])
+        self.assertEqual(list(usage["teams"]["assignments"]), ["alice", "bob"])
+        self.assertEqual(invalid.status_code, 422)
+        self.assertTrue(health["ok"])
 
 
 if __name__ == "__main__":
